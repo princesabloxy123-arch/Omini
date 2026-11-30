@@ -1,0 +1,6 @@
+{
+  "name": "HydrogenForge API",
+  "description": "Plataforma geradora de APIs customizadas com motor de backup de inteligência gratuita (Texto, Áudio e GPS) e configuração rápida para Vercel.",
+  "requestFramePermissions": ["microphone", "geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,24 @@
+[
+  {
+    "id": "api_f91357e3bca0",
+    "name": "API Omni Gratuita (Texto + Áudio + GPS)",
+    "apiKey": "hydro_live_e0d2e1a06387e39f3b492b9bec57d13cd411a9f8",
+    "customModel": "hydro-gemini-4-omni",
+    "baseTextModel": "gemini-4-hydrogen",
+    "baseAudioTtsModel": "gemini-3.8-flash-lite-tts",
+    "baseAudioTranscribeModel": "gemini-3.5-transcribe",
+    "baseGpsModel": "gemini-4-hydrogen",
+    "modalities": [
+      "text",
+      "audio-tts",
+      "audio-transcribe",
+      "gps"
+    ],
+    "systemInstruction": "Assistente completo multi-operação (Texto, Áudio e GPS) operando com roteamento gratuito Hydrogen e proteção de cache anti-cota.",
+    "profileCode": "BKP-0001",
+    "pinned": true,
+    "createdAt": "2026-11-30T13:55:06.535Z",
+    "requestCount": 0,
+    "cacheHits": 0
+  }
+]
