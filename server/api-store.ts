@@ -1,5 +1,6 @@
 import crypto from "crypto";
 import fs from "fs";
+import os from "os";
 import path from "path";
 import { FREE_MODELS } from "./gemini.ts";
 import { getProfileById, type BackupModality } from "./intelligence-matrix.ts";
@@ -27,31 +28,127 @@ interface CacheEntry<T> {
   expiresAt: number;
 }
 
-const DATA_DIR = path.resolve(process.cwd(), ".data");
+interface SignedKeyPayload {
+  id: string;
+  m: string;
+  pc: string;
+  mod: BackupModality[];
+  tts: string;
+}
+
+const IS_VERCEL = Boolean(process.env.VERCEL || process.env.NOW_REGION);
+const DATA_DIR = IS_VERCEL
+  ? path.resolve(os.tmpdir(), "hydrogenforge-data")
+  : path.resolve(process.cwd(), ".data");
 const STORE_FILE = path.resolve(DATA_DIR, "generated-apis.json");
 
-function ensureStoreDir() {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
+function getSigningSecret(): string {
+  return (
+    process.env.API_SIGNING_SECRET ||
+    process.env.GEMINI_API_KEY ||
+    "hydrogenforge-stateless-gateway-key"
+  );
+}
+
+function signKeyPayload(payload: SignedKeyPayload): string {
+  const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString(
+    "base64url"
+  );
+  const sig = crypto
+    .createHmac("sha256", getSigningSecret())
+    .update(encoded)
+    .digest("base64url")
+    .slice(0, 16);
+  return `hydro_live_${encoded}.${sig}`;
+}
+
+function verifyStatelessApiKey(apiKey: string): GeneratedApiRecord | null {
+  if (!apiKey.startsWith("hydro_live_")) return null;
+  const body = apiKey.slice("hydro_live_".length);
+  const dotIdx = body.lastIndexOf(".");
+  if (dotIdx <= 0) return null;
+
+  const encoded = body.slice(0, dotIdx);
+  const sig = body.slice(dotIdx + 1);
+  if (!encoded || !sig) return null;
+
+  const expectedSig = crypto
+    .createHmac("sha256", getSigningSecret())
+    .update(encoded)
+    .digest("base64url")
+    .slice(0, 16);
+
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expectedSig);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return null;
+  }
+
+  try {
+    const parsed = JSON.parse(
+      Buffer.from(encoded, "base64url").toString("utf8")
+    ) as Partial<SignedKeyPayload>;
+    if (!parsed.id || !parsed.m) return null;
+    const profile = parsed.pc ? getProfileById(parsed.pc) : undefined;
+    return {
+      id: parsed.id,
+      name: profile ? profile.title.split("—")[0].trim() : "API Customizada",
+      apiKey,
+      customModel: parsed.m,
+      baseTextModel: FREE_MODELS.TEXT_PRIMARY,
+      baseAudioTtsModel:
+        parsed.tts === FREE_MODELS.AUDIO_TTS_PRO
+          ? FREE_MODELS.AUDIO_TTS_PRO
+          : FREE_MODELS.AUDIO_TTS_LITE,
+      baseAudioTranscribeModel: FREE_MODELS.AUDIO_TRANSCRIBE,
+      baseGpsModel: FREE_MODELS.GPS_GROUNDING,
+      modalities:
+        Array.isArray(parsed.mod) && parsed.mod.length > 0
+          ? parsed.mod
+          : ["text", "audio-tts", "audio-transcribe", "gps"],
+      systemInstruction:
+        profile?.systemPrompt ||
+        "Assistente multi-operação gratuito com suporte a Texto, Áudio e GPS.",
+      profileCode: parsed.pc || "BKP-0001",
+      pinned: true,
+      createdAt: new Date().toISOString(),
+      requestCount: 0,
+      cacheHits: 0,
+    };
+  } catch {
+    return null;
   }
 }
 
-function generateSecureApiKey(): string {
-  const randomPart = crypto.randomBytes(20).toString("hex");
-  return `hydro_live_${randomPart}`;
+function generateSecureApiKey(payload: SignedKeyPayload): string {
+  return signKeyPayload(payload);
 }
 
 function createDefaultPinnedApi(): GeneratedApiRecord {
+  const id = `api_${crypto.randomBytes(6).toString("hex")}`;
+  const customModel = "hydro-gemini-4-omni";
+  const modalities: BackupModality[] = [
+    "text",
+    "audio-tts",
+    "audio-transcribe",
+    "gps",
+  ];
   return {
-    id: `api_${crypto.randomBytes(6).toString("hex")}`,
+    id,
     name: "API Omni Gratuita (Texto + Áudio + GPS)",
-    apiKey: generateSecureApiKey(),
-    customModel: "hydro-gemini-4-omni",
+    apiKey: generateSecureApiKey({
+      id,
+      m: customModel,
+      pc: "BKP-0001",
+      mod: modalities,
+      tts: FREE_MODELS.AUDIO_TTS_LITE,
+    }),
+    customModel,
     baseTextModel: FREE_MODELS.TEXT_PRIMARY,
     baseAudioTtsModel: FREE_MODELS.AUDIO_TTS_LITE,
     baseAudioTranscribeModel: FREE_MODELS.AUDIO_TRANSCRIBE,
     baseGpsModel: FREE_MODELS.GPS_GROUNDING,
-    modalities: ["text", "audio-tts", "audio-transcribe", "gps"],
+    modalities,
     systemInstruction:
       "Assistente completo multi-operação (Texto, Áudio e GPS) operando com roteamento gratuito Hydrogen e proteção de cache anti-cota.",
     profileCode: "BKP-0001",
@@ -66,20 +163,30 @@ let apisMemory: GeneratedApiRecord[] | null = null;
 const responseCache = new Map<string, CacheEntry<unknown>>();
 const MAX_CACHE_ENTRIES = 1500;
 
+function safeEnsureDir() {
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function loadApis(): GeneratedApiRecord[] {
   if (apisMemory) return apisMemory;
-  ensureStoreDir();
-  if (fs.existsSync(STORE_FILE)) {
-    try {
+  try {
+    if (safeEnsureDir() && fs.existsSync(STORE_FILE)) {
       const raw = fs.readFileSync(STORE_FILE, "utf8");
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed) && parsed.length > 0) {
         apisMemory = parsed;
         return apisMemory;
       }
-    } catch {
-      // fallback to fresh default store
     }
+  } catch {
+    // ignore read errors on ephemeral/read-only runtimes
   }
   const initial = [createDefaultPinnedApi()];
   apisMemory = initial;
@@ -88,11 +195,14 @@ function loadApis(): GeneratedApiRecord[] {
 }
 
 function persistApis(records: GeneratedApiRecord[]) {
-  ensureStoreDir();
-  if (!STORE_FILE.startsWith(DATA_DIR + path.sep)) {
-    throw new Error("Caminho de armazenamento inválido.");
+  apisMemory = records;
+  try {
+    if (!safeEnsureDir()) return;
+    if (!STORE_FILE.startsWith(DATA_DIR + path.sep)) return;
+    fs.writeFileSync(STORE_FILE, JSON.stringify(records, null, 2), "utf8");
+  } catch {
+    // Vercel serverless filesystem may be read-only outside /tmp or ephemeral; memory + HMAC keeps working
   }
-  fs.writeFileSync(STORE_FILE, JSON.stringify(records, null, 2), "utf8");
 }
 
 export function listGeneratedApis(): GeneratedApiRecord[] {
@@ -120,7 +230,10 @@ export function createGeneratedApi(input: {
       : `API Customizada #${records.length + 1}`);
 
   const cleanModel =
-    (input.customModel || "").trim().toLowerCase().replace(/[^a-z0-9._-]+/g, "-") ||
+    (input.customModel || "")
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]+/g, "-") ||
     profile?.customModelAlias ||
     `hydro-custom-${crypto.randomBytes(3).toString("hex")}`;
 
@@ -129,16 +242,26 @@ export function createGeneratedApi(input: {
       ? input.modalities
       : ["text", "audio-tts", "audio-transcribe", "gps"];
 
+  const id = `api_${crypto.randomBytes(6).toString("hex")}`;
+  const ttsModel =
+    profile?.upstreamModel === FREE_MODELS.AUDIO_TTS_PRO
+      ? FREE_MODELS.AUDIO_TTS_PRO
+      : FREE_MODELS.AUDIO_TTS_LITE;
+  const profileCode = profile?.code || "BKP-0001";
+
   const record: GeneratedApiRecord = {
-    id: `api_${crypto.randomBytes(6).toString("hex")}`,
+    id,
     name: cleanName,
-    apiKey: generateSecureApiKey(),
+    apiKey: generateSecureApiKey({
+      id,
+      m: cleanModel,
+      pc: profileCode,
+      mod: modalities,
+      tts: ttsModel,
+    }),
     customModel: cleanModel,
     baseTextModel: FREE_MODELS.TEXT_PRIMARY,
-    baseAudioTtsModel:
-      profile?.upstreamModel === FREE_MODELS.AUDIO_TTS_PRO
-        ? FREE_MODELS.AUDIO_TTS_PRO
-        : FREE_MODELS.AUDIO_TTS_LITE,
+    baseAudioTtsModel: ttsModel,
     baseAudioTranscribeModel: FREE_MODELS.AUDIO_TRANSCRIBE,
     baseGpsModel: FREE_MODELS.GPS_GROUNDING,
     modalities,
@@ -146,7 +269,7 @@ export function createGeneratedApi(input: {
       (input.systemInstruction || "").trim() ||
       profile?.systemPrompt ||
       "Assistente multi-operação gratuito com suporte a Texto, Áudio e GPS.",
-    profileCode: profile?.code || "BKP-0001",
+    profileCode,
     pinned: input.pinned !== false,
     createdAt: new Date().toISOString(),
     requestCount: 0,
@@ -171,7 +294,13 @@ export function rotateApiKey(id: string): GeneratedApiRecord | null {
   const records = loadApis();
   const target = records.find((r) => r.id === id);
   if (!target) return null;
-  target.apiKey = generateSecureApiKey();
+  target.apiKey = generateSecureApiKey({
+    id: target.id,
+    m: target.customModel,
+    pc: target.profileCode,
+    mod: target.modalities,
+    tts: target.baseAudioTtsModel,
+  });
   persistApis(records);
   return target;
 }
@@ -189,7 +318,17 @@ export function deleteGeneratedApi(id: string): boolean {
 }
 
 export function findApiByKey(apiKey: string): GeneratedApiRecord | undefined {
-  return loadApis().find((r) => r.apiKey === apiKey);
+  const existing = loadApis().find((r) => r.apiKey === apiKey);
+  if (existing) return existing;
+
+  const verified = verifyStatelessApiKey(apiKey);
+  if (verified) {
+    const records = loadApis();
+    records.unshift(verified);
+    persistApis(records);
+    return verified;
+  }
+  return undefined;
 }
 
 export function recordApiUsage(id: string, wasCacheHit: boolean) {

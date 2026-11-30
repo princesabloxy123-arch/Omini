@@ -12,6 +12,60 @@ import type {
   PlatformSummary,
 } from "./types";
 
+const LOCAL_APIS_STORAGE_KEY = "hydrogenforge_saved_apis_v1";
+
+function readLocalApis(): GeneratedApiRecord[] {
+  try {
+    const raw = localStorage.getItem(LOCAL_APIS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeLocalApis(records: GeneratedApiRecord[]) {
+  try {
+    localStorage.setItem(LOCAL_APIS_STORAGE_KEY, JSON.stringify(records));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function mergeApis(
+  serverApis: GeneratedApiRecord[],
+  localApis: GeneratedApiRecord[]
+): GeneratedApiRecord[] {
+  const byId = new Map<string, GeneratedApiRecord>();
+  for (const item of localApis) {
+    byId.set(item.id, item);
+  }
+  for (const item of serverApis) {
+    const existing = byId.get(item.id);
+    if (!existing) {
+      // Avoid adding duplicate default seed if user already has saved APIs locally
+      const hasSameDefault =
+        localApis.length > 0 &&
+        item.name === "API Omni Gratuita (Texto + Áudio + GPS)";
+      if (!hasSameDefault) {
+        byId.set(item.id, item);
+      }
+    } else {
+      byId.set(item.id, {
+        ...item,
+        pinned: existing.pinned,
+        requestCount: Math.max(item.requestCount, existing.requestCount),
+        cacheHits: Math.max(item.cacheHits, existing.cacheHits),
+      });
+    }
+  }
+  return Array.from(byId.values()).sort((a, b) => {
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    return b.createdAt.localeCompare(a.createdAt);
+  });
+}
+
 export default function App() {
   const [summary, setSummary] = useState<PlatformSummary | null>(null);
   const [apis, setApis] = useState<GeneratedApiRecord[]>([]);
@@ -19,6 +73,7 @@ export default function App() {
   const [creating, setCreating] = useState(false);
   const [loading, setLoading] = useState(true);
   const [toast, setToast] = useState<string | null>(null);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [stickyCopied, setStickyCopied] = useState<string | null>(null);
 
   const v1Url =
@@ -28,6 +83,7 @@ export default function App() {
       : "/api/v1");
 
   const showToast = useCallback((message: string) => {
+    setErrorBanner(null);
     setToast(message);
     setTimeout(() => {
       setToast((prev) => (prev === message ? null : prev));
@@ -48,12 +104,19 @@ export default function App() {
         const apisData = (await apisRes.json()) as {
           apis: GeneratedApiRecord[];
         };
-        setApis(apisData.apis);
+        const merged = mergeApis(apisData.apis, readLocalApis());
+        writeLocalApis(merged);
+        setApis(merged);
         setActiveApiId((prev) => {
-          if (prev && apisData.apis.some((a) => a.id === prev)) return prev;
-          const firstPinned = apisData.apis.find((a) => a.pinned);
-          return firstPinned?.id || apisData.apis[0]?.id || "";
+          if (prev && merged.some((a) => a.id === prev)) return prev;
+          const firstPinned = merged.find((a) => a.pinned);
+          return firstPinned?.id || merged[0]?.id || "";
         });
+      }
+    } catch {
+      const localOnly = readLocalApis();
+      if (localOnly.length > 0) {
+        setApis(localOnly);
       }
     } finally {
       setLoading(false);
@@ -78,17 +141,39 @@ export default function App() {
     pinned?: boolean;
   }) => {
     setCreating(true);
+    setErrorBanner(null);
     try {
       const res = await fetch("/api/platform/apis", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ...payload, pinned: true }),
       });
-      if (!res.ok) return;
+      const contentType = res.headers.get("content-type") || "";
+      if (!res.ok || !contentType.includes("application/json")) {
+        const errPayload = contentType.includes("application/json")
+          ? await res.json().catch(() => null)
+          : null;
+        throw new Error(
+          errPayload?.error ||
+            `Falha ao gerar API no servidor (HTTP ${res.status}). Verifique se o arquivo vercel.json e a pasta api/ estão publicados no repositório.`
+        );
+      }
       const data = (await res.json()) as { api: GeneratedApiRecord };
+      const updated = [
+        data.api,
+        ...readLocalApis().filter((a) => a.id !== data.api.id),
+      ];
+      writeLocalApis(updated);
+      setApis(updated);
       setActiveApiId(data.api.id);
       await refreshPlatform();
       showToast(`API "${data.api.name}" gerada e fixada na tela.`);
+    } catch (err: unknown) {
+      setErrorBanner(
+        err instanceof Error
+          ? err.message
+          : "Não foi possível gerar a API no momento."
+      );
     } finally {
       setCreating(false);
     }
@@ -119,28 +204,59 @@ export default function App() {
   };
 
   const handleTogglePin = async (id: string) => {
-    const res = await fetch(`/api/platform/apis/${id}/pin`, { method: "POST" });
-    if (res.ok) {
-      await refreshPlatform();
-    }
+    const nextLocal = apis.map((a) =>
+      a.id === id ? { ...a, pinned: !a.pinned } : a
+    );
+    writeLocalApis(nextLocal);
+    setApis(nextLocal);
+    await fetch(`/api/platform/apis/${id}/pin`, { method: "POST" }).catch(
+      () => null
+    );
+    await refreshPlatform();
   };
 
   const handleRotateKey = async (id: string) => {
-    const res = await fetch(`/api/platform/apis/${id}/rotate`, {
-      method: "POST",
-    });
-    if (res.ok) {
-      await refreshPlatform();
+    setErrorBanner(null);
+    try {
+      const res = await fetch(`/api/platform/apis/${id}/rotate`, {
+        method: "POST",
+      });
+      if (!res.ok) {
+        // Fallback: generate fresh API with same config if serverless cold-started
+        const current = apis.find((a) => a.id === id);
+        if (current) {
+          await handleCreateApi({
+            name: current.name,
+            customModel: current.customModel,
+            modalities: current.modalities,
+            systemInstruction: current.systemInstruction,
+            pinned: current.pinned,
+          });
+          return;
+        }
+        throw new Error("Não foi possível rotacionar a chave.");
+      }
+      const data = (await res.json()) as { api: GeneratedApiRecord };
+      const nextLocal = apis.map((a) => (a.id === id ? data.api : a));
+      writeLocalApis(nextLocal);
+      setApis(nextLocal);
       showToast("Nova chave automática gerada.");
+    } catch (err: unknown) {
+      setErrorBanner(
+        err instanceof Error ? err.message : "Erro ao rotacionar chave."
+      );
     }
   };
 
   const handleDeleteApi = async (id: string) => {
-    const res = await fetch(`/api/platform/apis/${id}`, { method: "DELETE" });
-    if (res.ok) {
-      await refreshPlatform();
-      showToast("API removida.");
-    }
+    const remaining = readLocalApis().filter((a) => a.id !== id);
+    writeLocalApis(remaining);
+    setApis(remaining);
+    await fetch(`/api/platform/apis/${id}`, { method: "DELETE" }).catch(
+      () => null
+    );
+    await refreshPlatform();
+    showToast("API removida.");
   };
 
   const jumpToSection = (apiId: string, sectionId: string) => {
@@ -276,7 +392,15 @@ export default function App() {
         id="top"
         className="flex-1 max-w-7xl w-full mx-auto px-6 py-8 space-y-8"
       >
-        {/* Toast feedback */}
+        {/* Error & Toast feedback */}
+        {errorBanner && (
+          <div
+            role="alert"
+            className="px-4 py-3 bg-red-50 border border-red-200 text-red-800 text-xs font-medium rounded-lg"
+          >
+            {errorBanner}
+          </div>
+        )}
         {toast && (
           <div
             role="status"

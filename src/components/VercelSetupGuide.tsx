@@ -317,19 +317,35 @@ export async function POST(req: Request) {
         </div>
       </div>
 
-      {/* Honest Quota Protection Note */}
-      <div className="mt-4 p-4 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-600 leading-relaxed">
-        <strong className="text-slate-900">
-          Proteção Anti-Cota do Gateway:
-        </strong>{" "}
-        Todas as chamadas enviadas da Vercel para{" "}
-        <code className="font-mono text-slate-800">{v1Url}</code> passam pelo
-        nosso motor de cache em memória (requisições repetidas de texto, áudio
-        ou coordenadas GPS retornam com{" "}
-        <code className="font-mono text-slate-800">X-Cache: HIT</code> sem
-        consumir cota) e contam com fallback automático entre{" "}
-        <code className="font-mono text-slate-800">gemini-4-hydrogen</code> e{" "}
-        <code className="font-mono text-slate-800">gemini-3.1-flash-lite</code>.
+      {/* Honest Quota Protection & Vercel Hosting Note */}
+      <div className="mt-4 p-4 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-600 leading-relaxed space-y-1.5">
+        <div>
+          <strong className="text-slate-900">
+            Proteção Anti-Cota do Gateway:
+          </strong>{" "}
+          Todas as chamadas enviadas para{" "}
+          <code className="font-mono text-slate-800">{v1Url}</code> passam pelo
+          nosso motor de cache (requisições repetidas de texto, áudio ou
+          coordenadas GPS retornam com{" "}
+          <code className="font-mono text-slate-800">X-Cache: HIT</code> sem
+          consumir cota) e contam com fallback automático entre{" "}
+          <code className="font-mono text-slate-800">gemini-4-hydrogen</code> e{" "}
+          <code className="font-mono text-slate-800">gemini-3.1-flash-lite</code>.
+        </div>
+        <div>
+          <strong className="text-slate-900">
+            Publicando este painel na Vercel:
+          </strong>{" "}
+          O repositório já inclui{" "}
+          <code className="font-mono text-slate-800">vercel.json</code> e a
+          função serverless{" "}
+          <code className="font-mono text-slate-800">api/index.ts</code>. Ao
+          publicar na Vercel, adicione a variável{" "}
+          <code className="font-mono text-slate-800">GEMINI_API_KEY</code> nas
+          Environment Variables do projeto para que o Playground e os endpoints{" "}
+          <code className="font-mono text-slate-800">/api/v1/*</code> executem
+          as gerações em produção.
+        </div>
       </div>
     </section>
   );
